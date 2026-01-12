@@ -1,0 +1,284 @@
+# ------------------------------------------------------------------------------
+# 1. Environment Setup
+# ------------------------------------------------------------------------------
+rm(list=ls())
+options(stringsAsFactors = F)
+
+# Core Packages
+library(Seurat)
+library(Harmony)
+library(clustree)
+library(dplyr)
+library(stringr)
+library(data.table)
+
+# Visualization
+library(ggplot2)
+library(cowplot)
+library(RColorBrewer)
+library(scCustomize)
+library(scRNAtoolVis) 
+library(ComplexHeatmap)
+library(ggpubr)
+
+# Annotation & Enrichment
+library(SingleR)
+library(celldex)
+library(GSVA)
+library(GSEABase)
+library(clusterProfiler)
+library(org.Mm.eg.db)
+library(EnhancedVolcano)
+
+# Set seed for reproducibility
+set.seed(1234)
+
+# >>> USER SETTINGS: UPDATE PATHS HERE <<<
+DIR_ROOT <- "./"  # Set your working directory
+setwd(DIR_ROOT)
+
+# Define paths to input matrices (BD Rhapsody output in 10X format)
+PATH_LIB1 <- file.path(DIR_ROOT, "data/lib1_matrix") 
+PATH_LIB2 <- file.path(DIR_ROOT, "data/lib2_matrix")
+PATH_META1 <- file.path(DIR_ROOT, "data/lib1_meta.csv")
+PATH_META2 <- file.path(DIR_ROOT, "data/lib2_meta.csv")
+
+# ------------------------------------------------------------------------------
+# 2. Data Loading & Quality Control
+# ------------------------------------------------------------------------------
+message("Loading Data...")
+
+# --- Load Library 1 ---
+K1.data <- Read10X(data.dir = PATH_LIB1)
+K1 <- CreateSeuratObject(counts = K1.data, project = "lib1", min.cells = 3, min.features = 200)
+
+meta.data1 <- read.csv(PATH_META1, header = T, stringsAsFactors = F)
+# Ensure index matching
+idx1 <- match(rownames(K1@meta.data), meta.data1$Cell_Index)
+K1@meta.data$sample <- meta.data1$Sample_Name[idx1]
+
+# --- Load Library 2 ---
+K2.data <- Read10X(data.dir = PATH_LIB2)
+K2 <- CreateSeuratObject(counts = K2.data, project = "lib2", min.cells = 3, min.features = 200)
+
+meta.data2 <- read.csv(PATH_META2, header = T, stringsAsFactors = F)
+idx2 <- match(rownames(K2@meta.data), meta.data2$Cell_Index)
+K2@meta.data$sample <- meta.data2$Sample_Name[idx2]
+
+# --- Merge & QC ---
+sce <- merge(K1, K2)
+Idents(sce) <- sce$sample
+
+# Filter specific samples
+sce <- subset(sce, idents = c('CTL3','CTL4','CTL6','EX2','EX4','EX5'))
+
+# Calculate Metrics
+sce[["percent.Rp"]] <- PercentageFeatureSet(sce, pattern = "^Rp[sl]")
+sce[["percent.mt"]] <- PercentageFeatureSet(sce, pattern = "^Mt") 
+
+# QC Visualization (Pre-filter)
+VlnPlot(sce, features = c("nFeature_RNA", "nCount_RNA", "percent.mt"), ncol = 3)
+
+# Filter based on Methods: 
+# >500 genes, <5000 genes, <30000 UMIs, <5% Mito
+sce <- subset(sce, subset = nFeature_RNA > 500 & nFeature_RNA < 5000 & 
+                            nCount_RNA < 30000 & percent.mt < 5)
+
+# ------------------------------------------------------------------------------
+# 3. Preprocessing & Harmony Integration
+# ------------------------------------------------------------------------------
+message("Preprocessing...")
+
+sce <- NormalizeData(sce, normalization.method = "LogNormalize", scale.factor = 1e4)
+sce <- FindVariableFeatures(sce)
+sce <- ScaleData(sce)
+sce <- RunPCA(sce, features = VariableFeatures(object = sce))
+
+# Run Harmony to correct batch effects between samples
+sce <- RunHarmony(sce, "sample")
+
+# Dimensionality Reduction (Using Dims 1:15 as per Methods)
+sce <- RunUMAP(sce, dims = 1:15, reduction = "harmony")
+sce <- FindNeighbors(sce, reduction = "harmony", dims = 1:15)
+
+# Clustering
+sce <- FindClusters(sce, resolution = 0.5, algorithm = 1)
+
+# ------------------------------------------------------------------------------
+# 4. Hybrid Cell Type Annotation (SingleR + Manual)
+# ------------------------------------------------------------------------------
+message("Performing Annotation...")
+
+# --- A. SingleR Automated Annotation ---
+# Load Mouse Immune Reference
+ref <- celldex::ImmGenData()
+
+# Run SingleR on normalized data
+sce_for_singleR <- GetAssayData(sce, slot = "data")
+pred.mouse <- SingleR(test = sce_for_singleR, ref = ref, labels = ref$label.main)
+
+# Add predictions to metadata
+sce[["SingleR.labels"]] <- pred.mouse$labels
+
+# Visualize/Check SingleR vs Clusters
+print(table(sce$seurat_clusters, sce$SingleR.labels))
+
+# --- B. Manual Annotation ---
+# Define Marker Genes for Validation
+genes_to_check <- c('Ptprc', 'Cdh5', 'Pecam1', # Endo/Immune
+                    'Cola1', 'Pdgfra', 'Tcf21', # Fibroblasts
+                    'Csf3r', 'S100a9', 'S100a8', # Granulocytes
+                    'Ms4a1', 'Cd79a', # B cells
+                    'Cd3e', 'Cd4', 'Cd8a', # T cells
+                    'Adgre1', 'Cd68', 'C1qa', # Macrophages
+                    'Cd11c', 'MhcII', # DCs
+                    'Mki67', 'Top2a') # Cycling
+
+DotPlot(sce, features = unique(genes_to_check), group.by = "seurat_clusters") + coord_flip()
+
+# Assign Cell Types (Corrected Spelling)
+# Note: Adjust ClusterIDs based on your specific run results
+celltype <- data.frame(ClusterID = 0:18, celltype = NA)
+celltype$celltype[celltype$ClusterID %in% c(0,1,2,3,4,5,6,8,9)] <- 'Macrophage'
+celltype$celltype[celltype$ClusterID %in% c(10)] <- 'Monocyte'
+celltype$celltype[celltype$ClusterID %in% c(14)] <- 'Fibroblast'
+celltype$celltype[celltype$ClusterID %in% c(12)] <- 'Endothelial'
+celltype$celltype[celltype$ClusterID %in% c(18)] <- 'Cycling'
+celltype$celltype[celltype$ClusterID %in% c(13)] <- 'B_cell'
+celltype$celltype[celltype$ClusterID %in% c(7)] <- 'DC'
+celltype$celltype[celltype$ClusterID %in% c(11,16)] <- 'T_cell'
+celltype$celltype[celltype$ClusterID %in% c(15,17)] <- 'T_like'
+
+# Map annotations to object
+current.cluster.ids <- celltype$ClusterID
+new.cluster.ids <- celltype$celltype
+names(new.cluster.ids) <- levels(sce)
+sce <- RenameIdents(sce, new.cluster.ids)
+sce$celltype <- Idents(sce)
+
+# Add Cohort Metadata
+sce$Cohort <- gsub("CTL[0-9]+", "CTL", sce$sample)
+sce$Cohort <- gsub("EX[0-9]+", "EX", sce$Cohort)
+
+# Save Annotated Object
+saveRDS(sce, file = file.path(DIR_ROOT, "Processed_All_Cells.rds"))
+
+# ------------------------------------------------------------------------------
+# 5. Macrophage Sub-clustering Analysis
+# ------------------------------------------------------------------------------
+message("Analyzing Macrophage Subsets...")
+
+# Subset Macrophages and Monocytes
+sub_mac <- subset(sce, idents = c('Macrophage','Monocyte'))
+
+# SCTransform Integration
+sub_list <- SplitObject(sub_mac, split.by = "sample")
+sub_list <- lapply(X = sub_list, FUN = function(x) {
+  x <- SCTransform(x, vars.to.regress = c("nCount_RNA", "percent.mt"), verbose = FALSE)
+})
+
+features <- SelectIntegrationFeatures(object.list = sub_list, nfeatures = 2000)
+sub_mac <- merge(sub_list[[1]], y = sub_list[2:length(sub_list)], project = "Mac_Sub")
+VariableFeatures(sub_mac) <- features
+DefaultAssay(sub_mac) <- "SCT"
+
+sub_mac <- RunPCA(sub_mac, verbose = FALSE)
+sub_mac <- RunHarmony(sub_mac, group.by.vars = "sample", assay.use = "SCT")
+
+# Sub-clustering
+sub_mac <- RunUMAP(sub_mac, reduction = "harmony", dims = 1:15)
+sub_mac <- FindNeighbors(sub_mac, reduction = "harmony", dims = 1:15)
+sub_mac <- FindClusters(sub_mac, resolution = 0.3)
+
+# Annotate Sub-clusters
+# Mapping based on marker expression (Lyve1, Ccr2, MHCII, etc.)
+
+# Ensure the number of IDs matches the number of clusters
+names(mac_ids) <- levels(sub_mac) 
+sub_mac <- RenameIdents(sub_mac, mac_ids)
+sub_mac$celltype_sub <- Idents(sub_mac)
+
+# Remove Contaminants
+sub_mac_clean <- subset(sub_mac, idents = c('Neutrophil', 'Low-quality'), invert = TRUE)
+
+# Visualization
+DimPlot(sub_mac_clean, reduction = "umap", label = TRUE, split.by = "Cohort")
+
+# ------------------------------------------------------------------------------
+# 6. Differential Expression & Enrichment (Lyve1+ Macrophage)
+# ------------------------------------------------------------------------------
+message("Differential Expression Analysis...")
+
+# Target: SS-Mφ1 (Lyve1+ ResMϕs)
+target_cluster <- "SS-Mφ1"
+sub_target <- subset(sub_mac_clean, idents = target_cluster)
+Idents(sub_target) <- "Cohort"
+
+# Find Markers: EX vs CTL
+deg_results <- FindMarkers(sub_target, ident.1 = "EX", ident.2 = "CTL", 
+                           test.use = "MAST", min.pct = 0.1, logfc.threshold = 0.0)
+
+# Save DEGs
+write.csv(deg_results, paste0("DEG_", target_cluster, "_EX_vs_CTL.csv"))
+
+# Volcano Plot
+EnhancedVolcano(deg_results,
+                lab = rownames(deg_results),
+                x = 'avg_log2FC', y = 'p_val_adj',
+                pCutoff = 1e-5, FCcutoff = 0.5,
+                title = paste0(target_cluster, ": EX vs CTL"),
+                subtitle = "Voluntary Running vs Control")
+
+# GO Enrichment (ClusterProfiler)
+message("GO Enrichment Analysis...")
+
+# Helper function for enrichment
+run_GO <- function(gene_list, direction_label) {
+  # Clean gene names (remove mitochondria/ensembl if needed)
+  gene_list <- gene_list[!grepl("^Mt", gene_list)]
+  
+  # Convert to Entrez
+  entrez <- bitr(gene_list, fromType="SYMBOL", toType="ENTREZID", OrgDb=org.Mm.eg.db)$ENTREZID
+  
+  # EnrichGO
+  ego <- enrichGO(gene = entrez, OrgDb = org.Mm.eg.db, ont = "MF", 
+                  pAdjustMethod = "BH", pvalueCutoff = 0.05, readable = TRUE)
+  
+  if(is.null(ego)) return(NULL)
+  res <- ego@result
+  res <- res[res$p.adjust < 0.05, ]
+  if(nrow(res) > 0) {
+    res$Direction <- direction_label
+    res$type <- ifelse(direction_label == "Upregulated", 1, -1)
+    return(res)
+  } else {
+    return(NULL)
+  }
+}
+
+# Define Up/Down genes
+up_genes <- rownames(deg_results[deg_results$avg_log2FC > 0.25 & deg_results$p_val_adj < 0.05, ])
+down_genes <- rownames(deg_results[deg_results$avg_log2FC < -0.25 & deg_results$p_val_adj < 0.05, ])
+
+go_up <- run_GO(up_genes, "Upregulated")
+go_down <- run_GO(down_genes, "Downregulated")
+
+# Mirrored Barplot
+if(!is.null(go_up) && !is.null(go_down)) {
+  plot_data <- rbind(head(arrange(go_up, p.adjust), 10),
+                     head(arrange(go_down, p.adjust), 10))
+  
+  plot_data$x_val <- -log10(plot_data$p.adjust) * plot_data$type
+  plot_data$Description <- reorder(plot_data$Description, plot_data$x_val)
+  
+  p_go <- ggplot(plot_data, aes(x = x_val, y = Description)) +
+    geom_segment(aes(xend = 0, yend = Description), color = "gray50") +
+    geom_point(aes(size = Count, color = x_val)) +
+    scale_color_gradient2(low = "blue", mid = "white", high = "red", name = "-log10(padj)") +
+    geom_vline(xintercept = 0, linetype = "dashed") +
+    theme_bw() +
+    labs(x = "Enrichment Score (-log10 p.adj * Sign)", y = "", title = "GO Enrichment (MF)")
+  
+  ggsave("Figure_GO_Enrichment.pdf", p_go, width = 10, height = 8)
+}
+
